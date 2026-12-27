@@ -1,0 +1,102 @@
+name: publish
+run-name: publish ${{ inputs.repo }} ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: The app repository, for example endigma/wildfire
+        required: true
+      tag:
+        description: The tag of the release that has the .flatpak file
+        required: true
+
+permissions: {}
+
+# The push replaces the full branch, so only one publish can run at a time.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # to push gh-pages
+    defaults:
+      run:
+        shell: bash
+    env:
+      REPO: ${{ inputs.repo }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the app repository
+        run: |
+          case "$REPO" in
+            endigma/wildfire) ;;
+            *) echo "::error::$REPO is not in the list of apps."; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Flatpak
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree
+
+      - name: Download the app
+        env:
+          GH_TOKEN: ${{ secrets.APPS_TOKEN }}
+        run: gh release download "$TAG" --repo "$REPO" --pattern '*.flatpak' --output "$RUNNER_TEMP/app.flatpak"
+
+      # A publish without the old repository deletes all other apps, so a failure must stop the job.
+      - name: Get the published repository
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch gh-pages "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/published"
+          test -s "$RUNNER_TEMP/published/repo/config"
+          echo "OLD_COMMIT=$(git -C "$RUNNER_TEMP/published" rev-parse HEAD)" >> "$GITHUB_ENV"
+          # Git does not keep empty directories, but ostree needs these.
+          mkdir -p "$RUNNER_TEMP/published/repo/tmp" "$RUNNER_TEMP/published/repo/refs/remotes"
+
+      - name: Add the app and sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+          KEY_ID: 8BED894334EE9F3DA76F4A7C76A2444A7922805C
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          trap 'gpgconf --kill all; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          repo="$RUNNER_TEMP/published/repo"
+          new="$RUNNER_TEMP/new"
+          ostree init --repo="$new" --mode=archive
+          flatpak build-import-bundle --no-update-summary "$new" "$RUNNER_TEMP/app.flatpak"
+          # The commit in the file has no parent. This makes a commit on top of the old version, so
+          # that an update downloads only the difference. It does nothing if the app is the same.
+          flatpak build-commit-from --no-update-summary --src-repo="$new" --gpg-sign="$KEY_ID" "$repo"
+          flatpak build-update-repo --gpg-sign="$KEY_ID" --generate-static-deltas --prune --prune-depth=3 "$repo"
+
+      - name: Push the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          site="$RUNNER_TEMP/site"
+          cp -a site "$site"
+          cp -a "$RUNNER_TEMP/published/repo" "$site/repo"
+          cd "$site"
+          git init --quiet --initial-branch gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config credential.helper '!gh auth git-credential'
+          git add --all
+          git commit --quiet --message "chore: publish $REPO $TAG"
+          # One commit without a parent keeps the history small. The lease stops the push if the
+          # branch changed after the download.
+          git push --force-with-lease="gh-pages:$OLD_COMMIT" "https://github.com/$GITHUB_REPOSITORY.git" gh-pages
